@@ -10,6 +10,7 @@ from typing import Any
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
+from homeassistant.util import dt as dt_util
 
 from .config_params import CleanMode, PSState, ps_state_matches_power_command, ps_state_implies_power_on
 from .connection import DolphinBleConnection
@@ -62,6 +63,7 @@ class DolphinCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._working_tracker = WorkingStatusTracker()
         self._force_full_poll = False
         self._fresh_ps_read = False
+        self._settings_task_running = False
 
     def _responsive_enabled(self) -> bool:
         return bool(get_integration_options(self._entry).get(OPT_RESPONSIVE_MODE, False))
@@ -147,6 +149,14 @@ class DolphinCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "internal_fffd_hex": fffd_raw.hex() if fffd_raw else prev.get("internal_fffd_hex"),
             "_raw_working": raw_working,
             "_gatt_working": gatt_working,
+            # LOCAL PATCH 2026-11-25: raw frames for the Fault sensor + settings.
+            "get_status_hex": self._session.last_get_status_hex,
+            "internal_hex": self._session.last_internal_hex,
+            "internal_read_at": (
+                dt_util.utcnow().isoformat() if internal_fresh else prev.get("internal_read_at")
+            ),
+            "settings": prev.get("settings") or {},
+            "settings_read_at": prev.get("settings_read_at"),
         }
 
     def _finalize_payload(
@@ -253,7 +263,21 @@ class DolphinCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 fffc_raw=fffc_raw,
                 fffd_raw=fffd_raw,
             )
-            return self._finalize_payload(merged)
+            result = self._finalize_payload(merged)
+            # LOCAL PATCH: refresh settings in the background when stale (robot reachable).
+            if ps is not None and self.settings_stale() and not self._settings_task_running:
+                self._settings_task_running = True
+
+                async def _bg() -> None:
+                    try:
+                        await self.async_refresh_settings()
+                    except Exception as err:  # noqa: BLE001
+                        _LOGGER.debug("settings refresh failed: %s", err)
+                    finally:
+                        self._settings_task_running = False
+
+                self.hass.async_create_task(_bg())
+            return result
         except Exception as err:  # noqa: BLE001 — keep last values
             _LOGGER.debug("Maytronics Dolphin coordinator update failed: %s", err)
             merged = self._merge_poll(
@@ -276,6 +300,27 @@ class DolphinCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Immediate full robot poll (bypasses responsive PS-only shortcut)."""
         self._force_full_poll = True
         await self.async_refresh()
+
+    # --- LOCAL PATCH 2026-11-25: robot/PSU settings (read on demand + every 6 h) ---
+    SETTINGS_MAX_AGE = timedelta(hours=6)
+
+    async def async_refresh_settings(self) -> None:
+        """Read climbing/delay/weekly timer/RTC/firmware/features and publish them."""
+        settings = await self._session.async_read_settings()
+        data = dict(self.data or {})
+        if settings:
+            merged = dict(data.get("settings") or {})
+            merged.update(settings)
+            data["settings"] = merged
+            data["settings_read_at"] = dt_util.utcnow().isoformat()
+        self.async_set_updated_data(data)
+
+    def settings_stale(self) -> bool:
+        ts = (self.data or {}).get("settings_read_at")
+        if not ts:
+            return True
+        parsed = dt_util.parse_datetime(ts)
+        return parsed is None or dt_util.utcnow() - parsed > self.SETTINGS_MAX_AGE
 
     async def async_refresh_until_power(
         self,

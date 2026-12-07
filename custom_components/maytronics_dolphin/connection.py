@@ -25,8 +25,14 @@ from .config_params import (
     CONFIG_PARAMS_CMD_WORKING_CLEAN_MODE,
     CleanMode,
     PSState,
+    SETTINGS_COMMANDS,
+    SETTINGS_KEYS,
     build_config_params_read_request,
+    build_config_params_write,
     build_config_params_write_cycle_time,
+    config_params_payload_parser,
+    decode_settings_payload,
+    parse_config_params_write_ack,
     parse_config_params_clean_mode,
     parse_config_params_cycle_time_minutes,
     parse_config_params_ps_state,
@@ -86,6 +92,9 @@ class DolphinBleConnection:
         self._command_waiters = 0
         self._client: BleakClientWithServiceCache | None = None
         self._shutting_down = False
+        # LOCAL PATCH 2026-11-25: raw notify frames kept for fault diagnosis.
+        self.last_get_status_hex: str | None = None
+        self.last_internal_hex: str | None = None
 
     def _command_pending(self) -> bool:
         return self._command_waiters > 0
@@ -479,34 +488,47 @@ class DolphinBleConnection:
         self,
         client: BleakClient,
     ) -> InternalParamsSnapshot | None:
+        def _capture_internal(data: bytes) -> InternalParamsSnapshot | None:
+            parsed = parse_internal_params_snapshot(data)
+            if parsed is not None:
+                self.last_internal_hex = bytes(data).hex()
+            return parsed
+
         snap = await self._read_gatt_notify_locked(
             client,
             INTERNAL_PARAMS_READ_UUID,
             INTERNAL_PARAMS_READ_UUID,
             build_internal_params_read_request(),
-            parse_internal_params_snapshot,
+            _capture_internal,
             "InternalParamsRead",
             abort_if_command_pending=True,
         )
         if snap:
             _LOGGER.debug(
-                "InternalParams: clean=%s climb=%s phase=%s motor=%s",
+                "InternalParams: clean=%s climb=%s phase=%s motor=%s error=%s",
                 snap.clean_mode_byte,
                 snap.climb_every,
                 snap.phase_byte,
                 snap.motor_aux,
+                snap.dolphin_error,
             )
         return snap
 
     async def _read_get_status_locked(
         self, client: BleakClient
     ) -> WorkingStatus | None:
+        def _capture_status(data: bytes) -> WorkingStatus | None:
+            parsed = parse_get_status_working(data)
+            if parsed is not None:
+                self.last_get_status_hex = bytes(data).hex()
+            return parsed
+
         working = await self._read_gatt_notify_locked(
             client,
             GET_STATUS_READ_UUID,
             GET_STATUS_READ_UUID,
             build_get_status_read_request(),
-            parse_get_status_working,
+            _capture_status,
             "GetStatusRead",
             abort_if_command_pending=True,
         )
@@ -521,6 +543,7 @@ class DolphinBleConnection:
             if raw:
                 plain = parse_get_status_working(bytes(raw))
                 if plain is not None:
+                    self.last_get_status_hex = bytes(raw).hex()
                     _LOGGER.debug("GetStatusRead plain read: %s (%s)", plain, bytes(raw).hex())
                 return plain
         except (BleakError, asyncio.TimeoutError):
@@ -615,6 +638,90 @@ class DolphinBleConnection:
             payload.hex(),
         )
         await self.async_send_gatt_packet(payload, CONFIG_PARAMS_WRITE_UUID)
+
+    # --- LOCAL PATCH 2026-11-25: generic ConfigParams write (with ACK) + settings read ---
+
+    async def async_write_config(
+        self, cmd: int, args: list[int], *, style: str = "int"
+    ) -> str:
+        """Write a ``ConfigParamsWrite`` frame to fff9 and wait briefly for its ACK.
+
+        Returns the ACK name ("NOERR", or "NO_ACK" when the robot sent none).
+        Raises ``HomeAssistantError`` when the robot rejects the write.
+        """
+        payload = build_config_params_write(cmd, args, style=style)
+        _LOGGER.info("Maytronics Dolphin config write cmd=%s args=%s → %s", cmd, args, payload.hex())
+        self._command_waiters += 1
+        try:
+            async with self._lock:
+                try:
+                    client = await self._ensure_connected_locked()
+                    acc = bytearray()
+                    loop = asyncio.get_running_loop()
+                    fut: asyncio.Future[str] = loop.create_future()
+
+                    def _handler(_sender: Any, data: bytearray) -> None:
+                        acc.extend(data)
+                        res = parse_config_params_write_ack(bytes(acc), cmd)
+                        if res is not None and not fut.done():
+                            fut.set_result(res)
+
+                    try:
+                        await client.start_notify(CONFIG_PARAMS_WRITE_UUID, _handler)
+                    except BleakError:
+                        _LOGGER.debug("start_notify fff9 (ignored)", exc_info=True)
+                    await asyncio.sleep(0.3)
+                    await client.write_gatt_char(CONFIG_PARAMS_WRITE_UUID, payload, response=True)
+                    try:
+                        result = await asyncio.wait_for(fut, timeout=3.0)
+                    except asyncio.TimeoutError:
+                        result = "NO_ACK"
+                    try:
+                        await client.stop_notify(CONFIG_PARAMS_WRITE_UUID)
+                    except BleakError:
+                        pass
+                except BleakError as err:
+                    await self._release_after_operation_locked(force=True)
+                    raise HomeAssistantError(f"BLE error: {err}") from err
+                finally:
+                    await self._release_after_operation_locked()
+        finally:
+            self._command_waiters = max(0, self._command_waiters - 1)
+        _LOGGER.info("Maytronics Dolphin config write cmd=%s ack=%s", cmd, result)
+        if result not in ("NOERR", "NO_ACK"):
+            raise HomeAssistantError(f"Robot rejected setting (cmd {cmd}): {result}")
+        return result
+
+    async def async_read_settings(self) -> dict[str, object]:
+        """Read the robot/PSU settings the MyDolphin app shows (one BLE session)."""
+        out: dict[str, object] = {}
+        async with self._lock:
+            try:
+                client = await self._ensure_connected_locked()
+            except (BleakError, HomeAssistantError) as err:
+                _LOGGER.debug("settings read: could not connect: %s", err)
+                await self._release_after_operation_locked(force=True)
+                return out
+            try:
+                for cmd in SETTINGS_COMMANDS:
+                    payload = await self._read_config_params_locked(
+                        client,
+                        cmd,
+                        config_params_payload_parser(cmd),
+                        f"Settings cmd {cmd}",
+                        timeout=2.5,
+                        warn_on_fail=False,
+                    )
+                    if payload is None:
+                        continue
+                    out[SETTINGS_KEYS[cmd]] = decode_settings_payload(cmd, payload)
+            except BleakError:
+                await self._release_after_operation_locked(force=True)
+                raise
+            finally:
+                await self._release_after_operation_locked()
+        _LOGGER.debug("Maytronics Dolphin settings: %s", out)
+        return out
 
     async def async_read_ps_state(
         self,

@@ -12,6 +12,19 @@ Version **1.17.6** · Wire protocol notes: [`custom_components/maytronics_dolphi
 
 ## Changelog
 
+### Unreleased
+
+Decoded from MyDolphin 2.3.19 (`InternalParamsRead`, `GetStatusRead`, `ConfigParamsRead/Write`, `DataByDolType`, `ErrorLogItem`). Tested on a Dolphin **M2** (type 4000).
+
+- **Fault sensor.** Shows the robot's current fault code and, when that byte is 0, the newest entry from the robot's 10-slot **error log** (code, power-on hour, minute, turn-on count). The robot often records a fault only in the log, so the fault byte alone reads 0. Includes the app's fault descriptions and the fix steps it shows.
+- **Robot details.** Model (from the type code, e.g. 4000 = M2), serial, motor hours, power-on hours, cleaning cycles started, filter status.
+- **Robot/PSU settings** (read every 6 h and on demand): firmware version, robot clock, the PSU's own weekly timer and repeat flag, delayed start, climbing period, enabled features.
+- **Clean mode select.** Offers the modes the app allows for the model (M2: regular, fast, floor-only, waterline, ultraclean). Floor-only is written as climbing period 234, as the app does.
+- **Cycle time select** now offers the cycle lengths the app allows for the model (M2: 90 / 120 / 150 min, labelled "N min"). It writes the app's `ConfigParamsWrite` layout (4-byte little-endian), replacing the previous units+0xFF frame.
+- **Buttons:** Refresh diagnostics (full status poll + settings read) and Sync robot clock (`setRTC`).
+- **Write ACKs.** Config writes wait for the robot's ACK and raise an error if it rejects the value (e.g. `INVALID_ARGS`).
+- **Fixes:** `InternalParamsRead` offset 30 is pool length and offset 21 is motor minutes in the APK, so they no longer drive the working-status fallback or the ultraclean wall/floor guess.
+
 ### 1.17.6
 
 - Same discovery fixes as intended for 1.17.5 (that tag shipped without the updated sources). Thanks again [@stormshaker](https://github.com/stormshaker) — [#7](https://github.com/randrcomputers/ha-maytronics-dolphin/issues/7).
@@ -81,7 +94,11 @@ The integration can also resolve a configured identity MAC to the on-air address
 | Entity / feature | Purpose |
 |------------------|---------|
 | **Power** | STARTUP / SHUTDOWN (`BTCommand` on `FFF8`) |
-| **Cycle time** | PS cycle length: **1 hour** (floor) or **2 hours** (floor + wall) — APK `setCicleTime` |
+| **Cycle time** | PS cycle length, options per model (M2: 90 / 120 / 150 min) — APK `setCicleTime` |
+| **Clean mode** | Clean program, options per model — APK `setCleanMode` |
+| **Fault** | Current fault or newest error-log entry, with description and fix steps |
+| Model, serial, motor / power-on hours, cycles, filter | Decoded from `InternalParamsRead` |
+| Firmware, robot clock, PSU weekly timer, delayed start, climbing, features | `ConfigParamsRead`, every 6 h |
 | **Autoclean** | Autoclean enable/disable |
 | **Cleaner state** | `PS_State` (off / on / hold / …) |
 | **Clean program**, surface, working status | From config/status polls |

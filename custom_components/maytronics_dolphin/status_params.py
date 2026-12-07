@@ -106,6 +106,125 @@ def parse_internal_params_snapshot(data: bytes) -> InternalParamsSnapshot | None
     )
 
 
+# --- LOCAL PATCH 2026-11-25: full InternalParamsRead decode (MyDolphin 2.3.19) ---
+
+# ``DataByDolType.getName`` (subset) and per-model clean modes / cycle minutes.
+DOL_TYPE_NAMES: dict[int, str] = {
+    901: "Everblue S", 903: "Everblue M", 908: "Select", 2002: "Dynamic",
+    2007: "Wizard", 2008: "Magic", 2009: "Magic Luminous", 2022: "Super Suction",
+    3002: "Dynamic", 3003: "Dynamic Plus / M4", 3004: "Dynamic Pro",
+    3006: "Dynamic Virtuoso", 3007: "Natural Bio", 3016: "M5 gyro BLE",
+    3333: "Wave", 3334: "Wave", 3335: "Wave 150", 4000: "M2", 4001: "M1",
+    4002: "Plus Battery", 4003: "ProX Battery",
+}
+DOL_TYPE_MODES: dict[int, list[str]] = {
+    4000: ["regular", "fast_mode", "floor_only", "waterline", "ultraclean"],
+    3016: ["regular", "floor_only", "waterline", "ultraclean"],
+}
+DOL_TYPE_CYCLE_MINUTES: dict[int, list[int]] = {
+    4000: [90, 120, 150],
+    3016: [90, 150, 210],
+}
+DEFAULT_MODES = ["regular", "fast_mode", "floor_only", "waterline", "ultraclean"]
+DEFAULT_CYCLE_MINUTES = [60, 90, 120, 150]
+
+# ``ErrorLogItem.getErrorDescription`` (non-Wave) — used for the error LOG.
+ERROR_LOG_DESCRIPTIONS: dict[int, str] = {
+    1: "DC in voltage", 2: "Out of water", 3: "Impeller 1 overload",
+    4: "Impeller 1 underload", 5: "Impeller 2 overload", 6: "Impeller 2 underload",
+    7: "Drive 1 overload", 8: "Drive 1 underload", 9: "Drive 2 overload",
+    10: "Drive 2 underload", 11: "Wall/floor sensor", 12: "DC in voltage 23V",
+    13: "Wall/floor sensor 2", 14: "Robot stuck", 15: "Power supply overheat",
+    16: "Power supply overload", 17: "Impeller 1 motor failure",
+    18: "Impeller 2 motor failure", 19: "Drive 1 motor failure",
+    20: "Drive 2 motor failure", 21: "Servo underload", 22: "Servo overload",
+    23: "Servo motor driver failure", 24: "Impeller controller 1",
+    25: "Impeller 1 no current", 26: "Drive controller 1", 27: "Drive 1 no current",
+    28: "Impeller controller 2", 29: "Impeller 2 no current",
+    30: "Drive controller 2", 31: "Drive 2 no current", 32: "Tilt sensor",
+    33: "Gyro sensor", 34: "Technician stamp",
+}
+
+
+def internal_frame(internal_hex: str | None) -> tuple[bytes, int] | None:
+    """Raw InternalParams frame + data base index (3 when PS on, as the APK assumes)."""
+    if not internal_hex:
+        return None
+    try:
+        b = bytes.fromhex(internal_hex)
+    except ValueError:
+        return None
+    base = _internal_data_base(b)
+    if base is None or len(b) < base + 127:
+        return None
+    return b, base
+
+
+def decode_internal_details(internal_hex: str | None) -> dict[str, object] | None:
+    """Port of ``InternalParamsRead.getAck`` field extraction (2.3.19)."""
+    fr = internal_frame(internal_hex)
+    if fr is None:
+        return None
+    b, i = fr
+    dol_type = (b[i + 6] << 16) | (b[i + 7] << 8) | b[i + 8]
+    # Serial: ch(i+37) + %02d(i+1) + %02d(i+2) + (i+3) + chr(i+4) + chr(i+5)
+    def _digit_or_char(v: int) -> str:
+        return str(v) if v <= 9 else chr(v + 48)
+    def _printable(v: int) -> str:
+        return chr(v) if 32 <= v < 127 else ""
+    serial = (
+        _digit_or_char(b[i + 37])
+        + f"{b[i + 1]:02d}"
+        + f"{b[i + 2]:02d}"
+        + _digit_or_char(b[i + 3])
+        + _printable(b[i + 4])
+        + _printable(b[i + 5])
+    )
+    return {
+        "dol_type": dol_type,
+        "model": DOL_TYPE_NAMES.get(dol_type, f"type {dol_type}"),
+        "serial": serial,
+        "cycle_minutes": b[i + 10] | (b[i + 11] << 8),
+        "clean_mode_byte": b[i + 41],
+        "climb_every": b[i + 31],
+        "pool_length": b[i + 30],
+        "motor_hours": (b[i + 20] << 8) | b[i + 19],
+        "motor_minutes": b[i + 21],
+        "pcb_hours": (b[i + 17] << 8) | b[i + 16],
+        "pcb_minutes": b[i + 18],
+        "turn_on_count": (b[i + 23] << 8) | b[i + 22],
+        "part_cycles": (b[i + 25] << 8) | b[i + 24],
+        "filter_state_hex": f"{b[i + 34]:02x}{b[i + 35]:02x}",
+        "led_state_hex": f"{b[i + 36]:02x}",
+        "dolphin_error": b[i + 118],
+    }
+
+
+def decode_error_log(internal_hex: str | None) -> list[dict[str, object]]:
+    """10 x 8-byte entries at base+47: code, hour(LE16), minute, turn-on count(LE16), ts(LE16)."""
+    fr = internal_frame(internal_hex)
+    if fr is None:
+        return []
+    b, i = fr
+    out: list[dict[str, object]] = []
+    for off in range(47, 127, 8):
+        p = i + off
+        code = b[p]
+        if code == 0:
+            continue
+        out.append(
+            {
+                "code": code,
+                "description": ERROR_LOG_DESCRIPTIONS.get(code, "Unknown"),
+                "pcb_hour": b[p + 1] | (b[p + 2] << 8),
+                "minute": b[p + 3],
+                "turn_on_count": b[p + 4] | (b[p + 5] << 8),
+                "timestamp": b[p + 6] | (b[p + 7] << 8),
+            }
+        )
+    return out
+
+
 def is_floor_only_marker(snap: InternalParamsSnapshot | None) -> bool:
     """APK rewrites ``regular``+climb 234 to ``floor_only`` in ``InternalParamsRead.getAck``."""
     if snap is None:
@@ -131,11 +250,9 @@ def resolve_working_status(
     if internal is not None:
         if internal.dolphin_error != 0:
             return WorkingStatus.FAULT
-        if internal.phase_byte in (1, 0x01):
-            return WorkingStatus.AT_WORK
-        if internal.motor_aux >= 8:
-            return WorkingStatus.AT_WORK
-        return WorkingStatus.FINISHED
+        # LOCAL PATCH: offsets 30/21 are pool length / motor minutes in the APK,
+        # not phase/motor activity, so they cannot infer at_work. Unknown instead.
+        return None
     if gatt == WorkingStatus.FAULT:
         return WorkingStatus.FAULT
     return None
@@ -196,12 +313,7 @@ def infer_cleaning_surface(
     if clean_mode in (CleanMode.REGULAR, CleanMode.FAST_MODE, CleanMode.DYNAMIC_FAST_CLEAN):
         return CleaningSurface.FLOOR
     if clean_mode == CleanMode.ULTRACLEAN:
-        if internal is not None:
-            # Experimental: phase byte at APK offset 30 — validate on your model via debug logs.
-            if internal.phase_byte in (1, 0x01):
-                return CleaningSurface.WALL
-            if internal.phase_byte in (0, 2, 0x02):
-                return CleaningSurface.FLOOR
+        # LOCAL PATCH: APK offset 30 is pool length, not a wall/floor phase.
         return CleaningSurface.UNKNOWN
     if clean_mode in (CleanMode.SWIMMER, CleanMode.LINE_TO, CleanMode.TIC_TAC):
         return CleaningSurface.UNKNOWN

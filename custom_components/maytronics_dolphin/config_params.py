@@ -151,6 +151,146 @@ def build_config_params_write_cycle_time(minutes: int) -> bytes:
     return bytes(buf)
 
 
+# --- LOCAL PATCH 2026-11-25: generic ConfigParams read/write (MyDolphin 2.3.19) ---
+# ``ConfigParamsWrite$CommandType`` / ``ConfigParamsRead$CommandType`` codes.
+CMD_CYCLE_TIME = 1
+CMD_CLIMBING = 2
+CMD_DELAY = 3
+CMD_WEEKLY_PROGRAM = 4
+CMD_CLEAN_MODE = 5
+CMD_WEEKLY_REPEAT = 6
+CMD_POOL_LENGTH = 8
+CMD_RTC = 9
+CMD_FW_VERSION = 10
+CMD_FEATURES = 11
+CMD_OWNER_WEEKLY = 14
+CMD_MMI_DELAY = 15
+FLOOR_ONLY_CLIMB = 234  # ``BLEManager.setCleanMode(floor_only)`` → climbing 234
+
+WRITE_ERRORS = [
+    "NOERR", "RC_COMMAND_CRC_ERROR", "UART_DOLPHIN_SEND_ERROR",
+    "SENT_TOO_SOON_AFTER_CONNECTION", "INVALID_CMD", "DOLPHIN_ACK_TIMEOUT",
+    "DOLPHIN_ACK_BAD_CSM", "DOLPHIN_NON_ACK", "DOLPHIN_NONE_ACK_2",
+    "DOLPHIN_ACK_BAD_CSM_2", "INVALID_ARGS", "FAILED_TO_WRITE_RTC_TO_FLASH",
+    "FAILED_TO_WRITE_WEEKLY_SCHEDULER_TO_FLASH",
+]
+
+
+def build_config_params_write(cmd: int, args: list[int], *, style: str = "int") -> bytes:
+    """Port of ``ConfigParamsWrite(int[], type).getBytes()`` (46-byte frame on fff9).
+
+    style ``int``: default branch — ``toBytes(args[0])`` reversed = 4-byte little-endian.
+    style ``bytes``: RTC / feature flags — low byte of each arg, no terminator.
+    style ``weekly``: weekly program — low byte of each arg, then 0xFF terminator.
+    """
+    buf = bytearray(CONFIG_PARAMS_WRITE_LEN)
+    buf[0] = SOP & 0xFF
+    buf[1] = cmd & 0xFF
+    a = 2
+    if style == "int":
+        v = int(args[0]) & 0xFFFFFFFF
+        buf[a : a + 4] = v.to_bytes(4, "little")
+    elif style in ("bytes", "weekly"):
+        if len(args) > CONFIG_PARAMS_WRITE_ARGS_LEN - (1 if style == "weekly" else 0):
+            raise ValueError("too many args")
+        for n, v in enumerate(args):
+            buf[a + n] = int(v) & 0xFF
+        if style == "weekly":
+            buf[a + len(args)] = 0xFF
+    else:
+        raise ValueError(f"unknown style {style}")
+    buf[-1] = crc_run(bytes(buf[:-1]), CONFIG_PARAMS_WRITE_LEN - 1)
+    return bytes(buf)
+
+
+def parse_config_params_write_ack(data: bytes, cmd: int) -> str | None:
+    """``ConfigParamsWrite.getAck``: error byte @2. Returns error name, "NOERR", or None (no ack yet)."""
+    i = 0
+    while i < len(data):
+        if data[i] == SOP and i + 2 < len(data) and data[i + 1] == (cmd & 0xFF):
+            e = data[i + 2]
+            return WRITE_ERRORS[e] if e < len(WRITE_ERRORS) else f"ERR_{e}"
+        i += 1
+    return None
+
+
+def config_params_payload_parser(cmd: int):
+    """Parser returning the 43-byte payload of a ``ConfigParamsRead`` ACK for ``cmd``."""
+
+    def _parse(data: bytes) -> bytes | None:
+        i = 0
+        while i < len(data):
+            if data[i] != SOP or i + 2 >= len(data) or data[i + 1] != (cmd & 0xFF):
+                i += 1
+                continue
+            if data[i + 2] != 0:
+                return b""  # robot answered with an error: settle, empty payload
+            if i + 47 > len(data):
+                return None  # wait for more notify fragments
+            if not _crc_ok_47(data, i):
+                return None
+            return bytes(data[i + 3 : i + 46])
+        return None
+
+    return _parse
+
+
+def decode_settings_payload(cmd: int, p: bytes) -> object:
+    """``ConfigParamsRead.getAck`` value decoding per command (2.3.19)."""
+    if not p:
+        return None
+    b0 = p[0]
+    if cmd == CMD_CLIMBING:
+        return None if b0 == 0xFF else b0
+    if cmd == CMD_DELAY:
+        return 0 if b0 == 0xFF else (b0 | (p[1] << 8))
+    if cmd == CMD_WEEKLY_PROGRAM:
+        days: dict[int, str] = {}
+        k = 0
+        while k + 2 < len(p) and p[k] != 0xFF and p[k] < 7:
+            days[p[k]] = f"{p[k + 1]:02d}:{p[k + 2]:02d}"
+            k += 3
+        return days
+    if cmd == CMD_WEEKLY_REPEAT:
+        return b0 == 1
+    if cmd == CMD_POOL_LENGTH:
+        return None if b0 == 0xFF else b0
+    if cmd == CMD_RTC:
+        return None if b0 == 0xFF else {"day": b0, "time": f"{p[1]:02d}:{p[2]:02d}"}
+    if cmd == CMD_FW_VERSION:
+        if b0 == 0xFF:
+            return None
+        return bytes(c for c in p if c not in (0xFF, 0)).decode("ascii", "replace").strip()
+    if cmd == CMD_FEATURES:
+        if b0 == 0xFF:
+            return None
+        f = p[1]
+        return {
+            "speed": bool(f & 8),
+            "weekly_timer": bool(f & 2),
+            "delayed_start": bool(f & 4),
+            "filter_status": bool(f & 1),
+            "raw": f"{p[0]:02x}{p[1]:02x}",
+        }
+    if cmd == CMD_OWNER_WEEKLY:
+        return {0: "MMI (power supply buttons)", 1: "RA (app)"}.get(b0)
+    if cmd == CMD_MMI_DELAY:
+        return {0: "none", 1: "short", 2: "long"}.get(b0)
+    return p.hex()
+
+
+SETTINGS_COMMANDS = (
+    CMD_CLIMBING, CMD_DELAY, CMD_WEEKLY_PROGRAM, CMD_WEEKLY_REPEAT,
+    CMD_RTC, CMD_FW_VERSION, CMD_FEATURES, CMD_OWNER_WEEKLY, CMD_MMI_DELAY,
+)
+SETTINGS_KEYS = {
+    CMD_CLIMBING: "climbing_period", CMD_DELAY: "delay_minutes",
+    CMD_WEEKLY_PROGRAM: "weekly_program", CMD_WEEKLY_REPEAT: "weekly_repeat",
+    CMD_RTC: "robot_clock", CMD_FW_VERSION: "firmware", CMD_FEATURES: "features",
+    CMD_OWNER_WEEKLY: "weekly_timer_owner", CMD_MMI_DELAY: "psu_delay_selection",
+}
+
+
 def cycle_time_label(minutes: int | None) -> str | None:
     """HA select option for known cycle lengths."""
     if minutes == CYCLE_TIME_MINUTES_1H:
