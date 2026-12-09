@@ -8,7 +8,9 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.util import dt as dt_util
 
+from .config_params import CMD_RTC
 from .connection import DolphinBleConnection
 from .const import (
     COMMAND_CHAR_UUID,
@@ -81,6 +83,8 @@ async def async_setup_entry(
         DolphinLedTestButton(entry),
         DolphinJoystickSendButton(entry),
         DolphinCardTestRunButton(entry),
+        DolphinRefreshDiagnosticsButton(entry),
+        DolphinSyncClockButton(entry),
     ]
     if get_integration_options(entry)[OPT_RECONNECT_BUTTON]:
         entities.append(DolphinBleReconnectButton(entry))
@@ -169,6 +173,42 @@ class DolphinCardTestRunButton(_DolphinButton):
         await self._send(
             build_bt_command_19(BTCommandType.CARD_TEST, card_subcommand=sub)
         )
+
+
+class DolphinRefreshDiagnosticsButton(_DolphinButton):
+    """Full status poll plus the robot/PSU settings read."""
+
+    def __init__(self, entry: ConfigEntry) -> None:
+        super().__init__(entry, "refresh_diagnostics", "Refresh diagnostics")
+        self._attr_icon = "mdi:refresh"
+
+    async def async_press(self) -> None:
+        coord = self.hass.data[DOMAIN][self._entry.entry_id].get(DATA_COORDINATOR)
+        if coord is None:
+            return
+        await coord.async_force_full_refresh()
+        await coord.async_refresh_settings()
+
+
+class DolphinSyncClockButton(_DolphinButton):
+    """APK ``BLEManager.setRTC`` — set the PSU clock to HA local time."""
+
+    def __init__(self, entry: ConfigEntry) -> None:
+        super().__init__(entry, "sync_clock", "Sync robot clock")
+        self._attr_icon = "mdi:clock-check-outline"
+
+    async def async_press(self) -> None:
+        now = dt_util.now()
+        session: DolphinBleConnection = self.hass.data[DOMAIN][self._entry.entry_id][
+            DATA_BLE_SESSION
+        ]
+        # Device day: Mon=0 .. Sun=6.
+        await session.async_write_config(
+            CMD_RTC, [now.weekday(), now.hour, now.minute], style="bytes"
+        )
+        coord = self.hass.data[DOMAIN][self._entry.entry_id].get(DATA_COORDINATOR)
+        if coord is not None:
+            await coord.async_refresh_settings()
 
 
 class DolphinBleReconnectButton(_DolphinButton):

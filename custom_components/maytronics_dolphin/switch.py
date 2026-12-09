@@ -115,13 +115,20 @@ class DolphinPowerSwitch(CoordinatorEntity, _DolphinBaseSwitch):
     async def async_turn_on(self, **kwargs: Any) -> None:
         self._pending_target = True
         self.async_write_ha_state()
+        session: DolphinBleConnection = self.hass.data[DOMAIN][self._entry.entry_id][
+            DATA_BLE_SESSION
+        ]
         try:
-            payload = build_bt_command_19(BTCommandType.STARTUP)
-            _LOGGER.info("Maytronics Dolphin STARTUP → fff8: %s", payload.hex())
-            await self._send(payload)
-            confirmed = await self.coordinator.async_refresh_until_power(True)
+            confirmed_ps = await session.async_send_power_command(turn_on=True)
+            confirmed = confirmed_ps is not None
             if confirmed:
-                await self.coordinator.async_force_full_refresh()
+                # Update coordinator from same-session confirm — no second connect.
+                prev = dict(self.coordinator.data or {})
+                prev["ps_state"] = confirmed_ps
+                prev["ps_poll_ok"] = True
+                self.coordinator.async_set_updated_data(
+                    self.coordinator._finalize_payload(prev, update_tracker=False)
+                )
                 schedule: DolphinScheduleManager | None = (
                     self.hass.data.get(DOMAIN, {})
                     .get(self._entry.entry_id, {})
@@ -132,6 +139,11 @@ class DolphinPowerSwitch(CoordinatorEntity, _DolphinBaseSwitch):
                     if not isinstance(minutes, int) or minutes <= 0:
                         minutes = 120
                     await schedule.async_note_manual_power_on(minutes)
+                # Heavy status poll later — do not block Power.
+                self.hass.async_create_task(
+                    self.coordinator.async_force_full_refresh(),
+                    f"{DOMAIN}_post_power_{self._entry.entry_id[:8]}",
+                )
             else:
                 _LOGGER.warning(
                     "Power on: STARTUP sent but PS_State did not reach ON "
@@ -144,6 +156,9 @@ class DolphinPowerSwitch(CoordinatorEntity, _DolphinBaseSwitch):
     async def async_turn_off(self, **kwargs: Any) -> None:
         self._pending_target = False
         self.async_write_ha_state()
+        session: DolphinBleConnection = self.hass.data[DOMAIN][self._entry.entry_id][
+            DATA_BLE_SESSION
+        ]
         try:
             schedule: DolphinScheduleManager | None = (
                 self.hass.data.get(DOMAIN, {})
@@ -154,11 +169,15 @@ class DolphinPowerSwitch(CoordinatorEntity, _DolphinBaseSwitch):
                 await schedule.async_abort_timed_run(
                     "power_switch_off", send_shutdown=False
                 )
-            payload = build_bt_command_19(BTCommandType.SHUTDOWN)
-            _LOGGER.info("Maytronics Dolphin SHUTDOWN → fff8: %s", payload.hex())
-            await self._send(payload)
-            confirmed = await self.coordinator.async_refresh_until_power(False)
-            if not confirmed:
+            confirmed_ps = await session.async_send_power_command(turn_on=False)
+            if confirmed_ps is not None:
+                prev = dict(self.coordinator.data or {})
+                prev["ps_state"] = confirmed_ps
+                prev["ps_poll_ok"] = True
+                self.coordinator.async_set_updated_data(
+                    self.coordinator._finalize_payload(prev, update_tracker=False)
+                )
+            else:
                 _LOGGER.debug("Power off sent; PS_State not confirmed after retries")
         finally:
             self._pending_target = None

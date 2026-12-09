@@ -7,14 +7,27 @@ import logging
 from homeassistant.components.select import SelectEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .config_params import (
+    CMD_CLEAN_MODE,
+    CMD_CLIMBING,
+    CMD_CYCLE_TIME,
+    CYCLE_TIME_UNIT_MINUTES,
+    FLOOR_ONLY_CLIMB,
+    CleanMode,
+    clean_mode_to_str,
     cycle_time_label,
     cycle_time_minutes_from_label,
+)
+from .status_params import (
+    DOL_TYPE_CYCLE_MINUTES,
+    DOL_TYPE_MODES,
+    decode_internal_details,
 )
 from .connection import DolphinBleConnection
 from .const import (
@@ -55,6 +68,7 @@ async def async_setup_entry(
         [
             DolphinCardTestSelect(entry),
             DolphinCycleTimeSelect(coordinator, entry),
+            DolphinCleanModeSelect(coordinator, entry),
         ],
         update_before_add=False,
     )
@@ -99,12 +113,89 @@ class DolphinCardTestSelect(SelectEntity):
         self.async_write_ha_state()
 
 
+def _model_type(coordinator: DolphinCoordinator) -> int:
+    details = decode_internal_details((coordinator.data or {}).get("internal_hex"))
+    if not details:
+        return 0
+    try:
+        return int(details["dol_type"])  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0
+
+
+class DolphinCleanModeSelect(CoordinatorEntity, SelectEntity):
+    """Clean program write for models whose mode list was verified.
+
+    Unlisted models (Triton until its type code is known) keep this unavailable
+    so the M2 mode list cannot be written.
+    """
+
+    _attr_has_entity_name = True
+    _attr_name = "Clean mode"
+    _attr_icon = "mdi:robot-vacuum-variant"
+
+    def __init__(self, coordinator: DolphinCoordinator, entry: ConfigEntry) -> None:
+        CoordinatorEntity.__init__(self, coordinator)
+        SelectEntity.__init__(self)
+        self._entry = entry
+        self._attr_unique_id = f"{entry.entry_id}_clean_mode_select"
+        name = entry.data.get(CONF_NAME) or "Dolphin"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, entry.entry_id)},
+            name=name,
+            manufacturer="Maytronics",
+            model="Dolphin (BLE)",
+            connections={(dr.CONNECTION_BLUETOOTH, dr.format_mac(entry.data[CONF_ADDRESS]))},
+        )
+
+    @property
+    def available(self) -> bool:
+        return _model_type(self.coordinator) in DOL_TYPE_MODES
+
+    @property
+    def options(self) -> list[str]:
+        return DOL_TYPE_MODES.get(_model_type(self.coordinator), ["regular"])
+
+    @property
+    def current_option(self) -> str | None:
+        if not self.available:
+            return None
+        data = self.coordinator.data or {}
+        details = decode_internal_details(data.get("internal_hex"))
+        mode = data.get("clean_mode")
+        if details is not None and details["climb_every"] == FLOOR_ONLY_CLIMB and (
+            mode is None or mode == CleanMode.REGULAR
+        ):
+            return "floor_only" if "floor_only" in self.options else None
+        label = clean_mode_to_str(mode) if mode is not None else None
+        return label if label in self.options else None
+
+    async def async_select_option(self, option: str) -> None:
+        model = _model_type(self.coordinator)
+        allowed = DOL_TYPE_MODES.get(model)
+        if not allowed or option not in allowed:
+            raise HomeAssistantError(f"{option} is not available on this model")
+        session: DolphinBleConnection = self.hass.data[DOMAIN][self._entry.entry_id][
+            DATA_BLE_SESSION
+        ]
+        if option == "floor_only":
+            await session.async_write_config(CMD_CLIMBING, [FLOOR_ONLY_CLIMB])
+        else:
+            code = {
+                "regular": CleanMode.REGULAR,
+                "ultraclean": CleanMode.ULTRACLEAN,
+                "waterline": CleanMode.WATERLINE,
+                "fast_mode": CleanMode.FAST_MODE,
+            }[option]
+            await session.async_write_config(CMD_CLEAN_MODE, [int(code)])
+        await self.coordinator.async_force_full_refresh()
+
+
 class DolphinCycleTimeSelect(CoordinatorEntity, SelectEntity):
-    """PS cycle length — APK ``BLEManager.setCicleTime`` (1h floor / 2h floor+wall)."""
+    """PS cycle length. Unlisted models stay on 1 hour / 2 hours."""
 
     _attr_has_entity_name = True
     _attr_name = "Cycle time"
-    _attr_options = CYCLE_TIME_OPTIONS
 
     def __init__(self, coordinator: DolphinCoordinator, entry: ConfigEntry) -> None:
         CoordinatorEntity.__init__(self, coordinator)
@@ -122,12 +213,23 @@ class DolphinCycleTimeSelect(CoordinatorEntity, SelectEntity):
         )
 
     @property
+    def options(self) -> list[str]:
+        minutes = DOL_TYPE_CYCLE_MINUTES.get(_model_type(self.coordinator))
+        if minutes:
+            return [f"{m} min" for m in minutes]
+        return list(CYCLE_TIME_OPTIONS)
+
+    @property
     def current_option(self) -> str | None:
         minutes = (self.coordinator.data or {}).get("cycle_time_minutes")
+        if _model_type(self.coordinator) in DOL_TYPE_CYCLE_MINUTES:
+            if not isinstance(minutes, int):
+                return None
+            label = f"{minutes} min"
+            return label if label in self.options else None
         label = cycle_time_label(minutes if isinstance(minutes, int) else None)
         if label in CYCLE_TIME_OPTIONS:
             return label
-        # Unknown/other PS values: prefer nearest of the two UI options.
         if isinstance(minutes, int):
             if minutes <= 90:
                 return "1 hour"
@@ -135,14 +237,21 @@ class DolphinCycleTimeSelect(CoordinatorEntity, SelectEntity):
         return None
 
     async def async_select_option(self, option: str) -> None:
-        if option not in CYCLE_TIME_OPTIONS:
+        if option not in self.options:
             return
-        minutes = cycle_time_minutes_from_label(option)
         session: DolphinBleConnection = self.hass.data[DOMAIN][self._entry.entry_id][
             DATA_BLE_SESSION
         ]
+        model = _model_type(self.coordinator)
         try:
-            await session.async_write_cycle_time_minutes(minutes)
+            if model in DOL_TYPE_CYCLE_MINUTES:
+                minutes = int(option.split()[0])
+                await session.async_write_config(
+                    CMD_CYCLE_TIME, [minutes // CYCLE_TIME_UNIT_MINUTES]
+                )
+            else:
+                minutes = cycle_time_minutes_from_label(option)
+                await session.async_write_cycle_time_minutes(minutes)
         except Exception as err:  # noqa: BLE001
             _LOGGER.warning("Maytronics Dolphin cycle time write failed: %s", err)
             raise

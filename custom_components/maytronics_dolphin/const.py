@@ -54,10 +54,14 @@ RESPONSIVE_ACTIVE_FULL_POLL_EVERY = 1
 RESPONSIVE_IDLE_FULL_POLL_EVERY = 5
 
 # Working status stabilizer (Phase 1 reliability).
+# Brief non-at_work holds; at_work itself is held for the selected cycle + grace
+# while BLE is away in the pool, then marked finished.
 WORKING_STATUS_AT_WORK_HOLD_SEC = 90
 WORKING_STATUS_FINISHED_HOLD_SEC = 7200
 WORKING_STATUS_UNKNOWN_AFTER_MISSES = 4
 WORKING_STATUS_RETRY_DELAY_SEC = 0.35
+WORKING_STATUS_DEFAULT_CYCLE_MIN = 120
+WORKING_STATUS_CYCLE_GRACE_SEC = 600
 
 # After power on/off, poll until PS_State matches or attempts exhausted.
 POWER_CONFIRM_ATTEMPTS = 5
@@ -72,3 +76,7 @@ DATA_JOY = "joy"
 DATA_CARD_SUB = "card_sub"
 DATA_SCHEDULE = "schedule"
 DATA_SCHEDULE_TRACKER = "schedule_tracker"
+
+# Shared across all config entries — ESPHome proxies have few GATT slots.
+DATA_BLE_CONNECT_LOCK = "ble_connect_lock"
+DATA_BLE_COMMAND_WAITERS = "ble_command_waiters"

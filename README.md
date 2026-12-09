@@ -6,11 +6,20 @@ Unofficial integration for **Maytronics Dolphin** robots that use the **MyDolphi
 
 **Not** MyDolphin **Plus** (v3.x / IoT). For Plus robots use **[ha-maytronics-dolphin-plus](https://github.com/randrcomputers/ha-maytronics-dolphin-plus)**.
 
-Version **1.17.6** · Wire protocol notes: [`custom_components/maytronics_dolphin/PROTOCOL.md`](custom_components/maytronics_dolphin/PROTOCOL.md)
+Version **1.17.7** · Wire protocol notes: [`custom_components/maytronics_dolphin/PROTOCOL.md`](custom_components/maytronics_dolphin/PROTOCOL.md)
 
 ---
 
 ## Changelog
+
+### 1.17.7
+
+- **Fault, model, serial, hours, filter, and error log** from the same internal-params read the status poll already does. Model shows `type NNNN` until that code is in the model table. Thanks [@jbyoll](https://github.com/jbyoll) — [#8](https://github.com/randrcomputers/ha-maytronics-dolphin/pull/8).
+- **Robot/PSU settings** (firmware, clock, weekly timer, delay, climbing, features) read on demand and at most every 6 hours after the robot answers. A failed read waits 6 hours instead of retrying every poll.
+- **Clean mode select** is writable only for type codes with a verified mode list (M2 4000, M5 3016). Other robots, including Triton, keep the existing read-only clean program.
+- **Cycle time** stays **1 hour / 2 hours** and the existing unit-byte + `0xFF` write unless the robot's type code is in the tested list (M2: 90/120/150, M5: 90/150/210).
+- **Buttons:** Refresh diagnostics, Sync robot clock.
+- Working status no longer treats pool length or motor minutes as "cleaning" when the status read itself is missing.
 
 ### 1.17.6
 
@@ -81,7 +90,11 @@ The integration can also resolve a configured identity MAC to the on-air address
 | Entity / feature | Purpose |
 |------------------|---------|
 | **Power** | STARTUP / SHUTDOWN (`BTCommand` on `FFF8`) |
-| **Cycle time** | PS cycle length: **1 hour** (floor) or **2 hours** (floor + wall) — APK `setCicleTime` |
+| **Cycle time** | **1 hour** or **2 hours** on unlisted models (Triton). Listed models use their own times (M2: 90/120/150) |
+| **Clean mode** | Writable only after the robot reports a listed type code. Unlisted models do not get the M2 mode list |
+| **Fault** | Current fault, or the newest error-log entry, with the app's description |
+| Model, serial, hours, cycles, filter | From the internal-params frame. Model includes the numeric type code |
+| Firmware, clock, weekly timer, delay, climbing, features | Settings read, at most every 6 hours |
 | **Autoclean** | Autoclean enable/disable |
 | **Cleaner state** | `PS_State` (off / on / hold / …) |
 | **Clean program**, surface, working status | From config/status polls |
